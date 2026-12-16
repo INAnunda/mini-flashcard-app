@@ -5,6 +5,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('./db');
 const authenticateToken = require('./middleware/auth');
+const redisClient = require('./redisClient');
 
 const app = express();
 app.use(cors());
@@ -85,25 +86,58 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 // ==========================================
-// 2. PROTECTED FLASHCARD ROUTES (ล็อคด้วย authenticateToken)
+// 2. PROTECTED FLASHCARD ROUTES + REDIS CACHING
 // ==========================================
 
-// [GET] ดึงคำศัพท์เฉพาะของ User ที่ล็อกอินอยู่
+// [GET] ดึงคำศัพท์ (เช็กจาก Redis ก่อน ถ้าไม่มีค่อยดึงจาก PostgreSQL)
 app.get('/api/cards', authenticateToken, async (req, res) => {
+  const userId = req.user.userId;
+  // ตั้งชื่อ Key แยกตาม User เพื่อไม่ให้ข้อมูลปนกัน เช่น "cards:user:1"
+  const cacheKey = `cards:user:${userId}`;
+
   try {
+    // 1. ค้นหาใน Redis ก่อน
+    const cachedCards = await redisClient.get(cacheKey);
+
+    if (cachedCards) {
+      // [CACHE HIT] เจอข้อมูลใน RAM ส่งกลับทันที!
+      return res.status(200).json({
+        success: true,
+        source: '⚡ Redis Cache',
+        count: JSON.parse(cachedCards).length,
+        data: JSON.parse(cachedCards),
+      });
+    }
+
+    // 2. [CACHE MISS] ไม่เจอใน Redis -> วิ่งไป Query จาก PostgreSQL
     const result = await pool.query(
       'SELECT * FROM flashcards WHERE user_id = $1 ORDER BY id DESC',
-      [req.user.userId] // ดึง ID จากบัตร JWT ของคนยิง
+      [userId]
     );
-    res.status(200).json({ success: true, count: result.rows.length, data: result.rows });
+
+    // 3. บันทึกลง Redis ไว้ใช้ครั้งหน้า พร้อมตั้งเวลาหมดอายุ (EX: 60 วินาที)
+    // Redis เก็บได้เฉพาะ String จึงต้องแปลง Array เป็น JSON String ก่อน
+    await redisClient.set(cacheKey, JSON.stringify(result.rows), {
+      EX: 60,
+    });
+
+    res.status(200).json({
+      success: true,
+      source: '🐢 PostgreSQL Database',
+      count: result.rows.length,
+      data: result.rows,
+    });
   } catch (err) {
+    console.error(err.message);
     res.status(500).json({ success: false, message: 'เกิดข้อผิดพลาดในการดึงข้อมูล' });
   }
 });
 
-// [POST] เพิ่มคำศัพท์เข้าบัญชีของตัวเอง
+// [POST] เพิ่มคำศัพท์ใหม่ + ล้างแคชเก่า (Cache Invalidation)
 app.post('/api/cards', authenticateToken, async (req, res) => {
   const { kanji, reading, meaning } = req.body;
+  const userId = req.user.userId;
+
   if (!kanji || !meaning) {
     return res.status(400).json({ success: false, message: 'กรุณาระบุ kanji และ meaning' });
   }
@@ -111,27 +145,35 @@ app.post('/api/cards', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
       'INSERT INTO flashcards (user_id, kanji, reading, meaning) VALUES ($1, $2, $3, $4) RETURNING *',
-      [req.user.userId, kanji, reading || '', meaning]
+      [userId, kanji, reading || '', meaning]
     );
+
+    // ลบแคชเก่าทิ้ง เพื่อบังคับให้การ GET ครั้งต่อไปไปดึงข้อมูลใหม่ล่าสุดจาก DB
+    await redisClient.del(`cards:user:${userId}`);
+
     res.status(201).json({ success: true, data: result.rows[0] });
   } catch (err) {
     res.status(500).json({ success: false, message: 'เกิดข้อผิดพลาดในการบันทึกข้อมูล' });
   }
 });
 
-// [DELETE] ลบคำศัพท์ (เช็กด้วยว่าเป็นเจ้าของการ์ดใบนี้จริงไหม)
+// [DELETE] ลบคำศัพท์ + ล้างแคชเก่า
 app.delete('/api/cards/:id', authenticateToken, async (req, res) => {
   const cardId = parseInt(req.params.id);
+  const userId = req.user.userId;
 
   try {
     const result = await pool.query(
       'DELETE FROM flashcards WHERE id = $1 AND user_id = $2 RETURNING *',
-      [cardId, req.user.userId]
+      [cardId, userId]
     );
 
     if (result.rowCount === 0) {
       return res.status(404).json({ success: false, message: 'ไม่พบคำศัพท์ หรือคุณไม่มีสิทธิ์ลบการ์ดนี้' });
     }
+
+    // ลบแคชเก่าทิ้งเช่นกัน
+    await redisClient.del(`cards:user:${userId}`);
 
     res.status(200).json({ success: true, message: 'ลบคำศัพท์เรียบร้อย' });
   } catch (err) {
