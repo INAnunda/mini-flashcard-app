@@ -8,7 +8,11 @@ const authenticateToken = require('./middleware/auth');
 const redisClient = require('./redisClient');
 
 const app = express();
-app.use(cors());
+app.use(cors({
+  origin: process.env.FRONTEND_URL || 'http://localhost:3000',
+  methods: ['GET', 'POST', 'PUT', 'DELETE'],
+  allowedHeaders: ['Content-Type', 'Authorization'], // อนุญาตให้ส่ง Header ของ JWT มาได้
+}));
 app.use(express.json());
 
 // ==========================================
